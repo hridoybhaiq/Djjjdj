@@ -1,0 +1,94 @@
+name: Build GI EARN User APK
+
+# Upload GI-EARN-USER.zip to the ROOT of the repository, then push to main
+# (or run this workflow by hand: Actions > Build GI EARN User APK > Run workflow).
+# The APK is attached to the run as the artifact "GI-EARN-debug-apk".
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ZIP_FILE: GI-EARN-USER.zip
+      APP_DIR: user-app
+      # Package name of the USER app inside google-services.json.
+      # To use another one, add a repository variable GI_USER_PACKAGE (Settings > Secrets and variables > Actions > Variables).
+      DEFAULT_PACKAGE: com.gi.earn
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up the Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Extract the ZIP
+        run: |
+          set -euo pipefail
+          test -f "$ZIP_FILE" || { echo "::error::$ZIP_FILE was not found in the repository root."; exit 1; }
+          rm -rf "$APP_DIR"
+          unzip -q "$ZIP_FILE" -d "$APP_DIR"
+          test -f "$APP_DIR/settings.gradle" || { echo "::error::settings.gradle is not at the top of $ZIP_FILE."; exit 1; }
+
+      - name: Add google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > "$APP_DIR/app/google-services.json"
+          fi
+          test -s "$APP_DIR/app/google-services.json" || { echo "::error::google-services.json is missing. Add the GOOGLE_SERVICES_JSON secret or put the file at app/google-services.json inside the ZIP."; exit 1; }
+          PROJECT=$(jq -r '.project_info.project_id' "$APP_DIR/app/google-services.json")
+          if [ "$PROJECT" != "gibrowser" ]; then
+            echo "::error::google-services.json belongs to project '$PROJECT', not 'gibrowser'."; exit 1
+          fi
+          WANT="${{ vars.GI_USER_PACKAGE }}"
+          WANT="${WANT:-$DEFAULT_PACKAGE}"
+          if ! jq -e --arg p "$WANT" '.client[].client_info.android_client_info | select(.package_name == $p)' "$APP_DIR/app/google-services.json" >/dev/null; then
+            echo "::error::Package '$WANT' is not registered in google-services.json. Registered packages:"
+            jq -r '.client[].client_info.android_client_info.package_name' "$APP_DIR/app/google-services.json"
+            exit 1
+          fi
+          echo "GI_PACKAGE=$WANT" >> "$GITHUB_ENV"
+          echo "Building package $WANT for project $PROJECT"
+
+      - name: Build the debug APK
+        working-directory: user-app
+        env:
+          ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_REWARDED_UNIT_ID: ${{ secrets.ADMOB_REWARDED_UNIT_ID }}
+        run: |
+          set -euo pipefail
+          ARGS=(-PgiPackage="$GI_PACKAGE")
+          # The AdMob ids are already inside app/build.gradle. Secrets override them only when set.
+          if [ -n "${ADMOB_APP_ID:-}" ]; then ARGS+=(-PgiAdmobAppId="$ADMOB_APP_ID"); fi
+          if [ -n "${ADMOB_REWARDED_UNIT_ID:-}" ]; then ARGS+=(-PgiRewardedUnit="$ADMOB_REWARDED_UNIT_ID"); fi
+          gradle assembleDebug --stacktrace "${ARGS[@]}"
+
+      - name: Check the APK exists
+        run: |
+          set -euo pipefail
+          ls -l user-app/app/build/outputs/apk/debug/*.apk
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GI-EARN-debug-apk
+          path: user-app/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
